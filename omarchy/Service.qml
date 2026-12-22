@@ -65,9 +65,19 @@ Item {
     } else if (s.state === "loaded") {
       settingUp = false
       poll.stop()
-      if (s.outdated && !notified) {
+      if (s.restart && s.library !== s.loaded && !notified) {
+        notified = true
+        notify("The new version is built. Log out and back in to load it.", "", false)
+      } else if (s.outdated && !notified) {
         notified = true
         notify("An update is ready. Click to rebuild.", "Rebuild", false)
+      }
+    } else if (s.state === "restart") {
+      settingUp = false
+      poll.stop()
+      if (!notified) {
+        notified = true
+        notify("Hyprland was updated while running. Log out and back in to load the plugin.", "", true)
       }
     } else if (settingUp) {
       return

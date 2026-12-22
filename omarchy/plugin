@@ -52,8 +52,13 @@ mapped_paths() {
 # A soname bump in Hyprland's libraries keeps the commit but breaks the old build.
 abi_broken() { ldd "$1" 2>/dev/null | grep -q 'not found'; }
 
+# A package update replaced the running compositor's binary. Hyprland looks up functions
+# to hook in that file, so a plugin loaded now cannot work, even one built for this commit.
+binary_replaced() { [[ $(readlink "/proc/$(hyprland_pid)/exe" 2>/dev/null) == *" (deleted)" ]]; }
+
 status() {
-  local commit loaded built="" stamp=null available=false broken=false
+  local commit loaded built="" stamp=null available=false broken=false replaced=false
+  binary_replaced && replaced=true
   commit=$(running_commit)
   loaded=$(loaded_path)
   if [[ -f $STAMP ]]; then
@@ -64,16 +69,18 @@ status() {
   fi
   jq -nc --arg loaded "$loaded" --arg cache "$CACHE/" --arg built "$built" \
     --arg commit "$commit" --arg source "$(source_commit)" \
-    --argjson stamp "$stamp" --argjson available "$available" --argjson broken "$broken" '
+    --argjson stamp "$stamp" --argjson available "$available" --argjson broken "$broken" --argjson replaced "$replaced" '
     {
       state: (
         if $stamp != null and ($available | not) then "missing"
         elif $loaded != "" then (if ($loaded | startswith($cache)) then "loaded" else "foreign" end)
         elif $stamp == null or ($available | not) then "missing"
         elif $stamp.hyprland != $commit or $broken then "stale"
+        elif $replaced then "restart"
         else "ready" end),
       outdated: ($stamp != null and $stamp.source != $source),
-      swap: ($available and $loaded != "" and ($loaded | startswith($cache)) and $built != $loaded
+      restart: $replaced,
+      swap: ($available and ($replaced | not) and $loaded != "" and ($loaded | startswith($cache)) and $built != $loaded
              and $stamp != null and $stamp.hyprland == $commit),
       loaded: $loaded, library: $built
     }'
@@ -299,6 +306,7 @@ setup() (
     rm -rf -- "$keep"
   done
   echo "$NAME is built for Hyprland ${running:0:12}."
+  if binary_replaced; then echo "Hyprland was updated while running. Log out and back in to load this build."; fi
 )
 
 case ${1:-} in
