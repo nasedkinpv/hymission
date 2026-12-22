@@ -1,0 +1,29 @@
+name: AArch64 build and tests
+
+# The hook backend for AArch64 is skipped on x86-64 runners, so it needs a native one.
+on:
+  push:
+    branches: [master, perf-and-reliability]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build against the locked Hyprland release and run offline tests
+        run: nix build -L .#hymission 2>&1 | tee build.log
+        shell: bash
+      - name: The AArch64 hook test must run, not skip
+        run: grep -E 'hymission-hook-aarch64-test .*Passed' build.log
