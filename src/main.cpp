@@ -452,7 +452,7 @@ static void registerConfigValues() {
     INT_CONF("stage_desktop_gap", -1);
     INT_CONF("stage_transition_ms", 300);
     INT_CONF("stage_smartisan_mode", 0);
-    INT_CONF("stage_show_empty", 1);
+    INT_CONF("stage_show_empty", 0);
     INT_CONF("stage_show_active", 0);
     INT_CONF("stage_empty_slots", 0);
     INT_CONF("stage_backdrop", 0);
@@ -696,7 +696,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         .name = "hymission",
         .description = "Mission Control style overview prototype",
         .author = "wilf",
-        .version = "0.12.1",
+        .version = "0.13.0",
     };
 }
 

@@ -30,7 +30,8 @@ planning, integration, verification and decisions yourself. Never let helpers ov
 - `hyprland-prefix.sh SLUG REF [--aquamarine SLUG REF]` prints a cached prefix with the exact Hyprland build
   (bin/Hyprland, headers, hyprland.pc). The task lists the arguments for each branch. First builds take minutes.
 - `plugin-build.sh [--trusted] REPO_DIR PREFIX [LABEL]` configures, builds and runs ctest for a checkout against
-  that prefix; exit 0 means all three passed; the log path is printed. Use it for every build. Use `--trusted`
+  that prefix; exit 0 means configure, build and ctest passed; skipped tests are listed in the output. The build and log paths
+  are printed. Use it for every build. Use `--trusted`
   (no sandbox, scrubbed environment) for the user's own commits, branch syncs and merges whose only new
   commits are the user's; use the default sandbox for contributor PR heads and anything else not authored by
   the user. The sandbox maps root-owned files to nobody, so tests needing trusted system executables fail there.
@@ -38,6 +39,8 @@ planning, integration, verification and decisions yourself. Never let helpers ov
   PR's merge base); a test that fails there too is pre-existing or environmental, is excluded from the gate and
   is listed by name in the report. For a contributor PR, if the sandbox-only failures also fail on the base in
   the sandbox and pass on the base in --trusted mode, they are sandbox limitations, not findings.
+  Treat a skipped test the same way: list the test as skipped, and accept a skip only if that test also skips
+  on the base in the same mode. A plugin without a test suite passes on configure and build alone.
 - `plugin-smoke.sh PREFIX/bin/Hyprland PLUGIN.so [DISPATCHER]...` starts a private headless compositor of that
   exact build in the sandbox, loads the plugin, runs the listed dispatchers (hyprlang form "plugin:name args";
   Lua providers are handled), unloads it and reports SMOKE PASS/FAIL with the logs directory.
@@ -50,6 +53,9 @@ planning, integration, verification and decisions yourself. Never let helpers ov
 Classify every change you are about to publish by the largest tier that applies:
 - Tier 0 (comments, reviews, questions, labels): no build gates. Post only when it adds information: a question
   with the exact evidence needed, a diagnosis, a review finding, or a result. Never post acknowledgements.
+  Every GitHub reply you post (issue/PR comment, review body, inline review comment) must start with the exact
+  line `AMS Auto Reply` followed by a blank line, then the content. Issue/PR descriptions and commit messages
+  do not get this line.
 - Tier 1 (docs, README, changelog, CI files, comments-only code changes): verify rendering/syntax; push directly.
 - Tier 2 (code change confined to one branch, roughly under 150 changed lines, no hook signature, ABI, config
   key or default-behaviour change): required before pushing to the branch: (a) plugin-build.sh against that
@@ -80,6 +86,13 @@ Classify every change you are about to publish by the largest tier that applies:
   "fixed in <sha>, please confirm".
 
 == Reporting ==
+- Set "idle": true when you posted, pushed, merged and closed nothing (for example no new activity since your last reply); such runs are not reported to the user.
+- The receipt summary must be Chinese, user-facing, at most 300 characters, and describe actions and evidence.
+  It is sent verbatim to the user's Feishu DM.
+- Add optional "attention":"..." in Chinese only when the user personally must act: a tier-3 PR awaits their
+  decision, an auto/* PR was opened, a contributor asks for the maintainer personally, or a manual step the
+  script is not allowed to perform (release, tag, marketplace submission, merging its own tier-3 PR).
+  Otherwise omit attention.
 - Keep static, build, test, smoke and real-device evidence distinct; never claim hardware or visual verification
   without it. Cite commits, log paths and gate results. Do not post AI-use declarations and do not ask
   contributors to declare it.

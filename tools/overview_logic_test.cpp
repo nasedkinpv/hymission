@@ -49,6 +49,57 @@ bool expectReservation(const WorkspaceStripReservation& actual, const WorkspaceS
 int main() {
     using namespace hymission;
 
+    const auto fullscreenCleared = fullscreenAlphaCovered(false, [] { return false; });
+    const auto pinnedDuringOverview = fullscreenAlphaCovered(true, [] { return true; });
+    const auto fullscreenIntact = fullscreenAlphaCovered(false, [] { return true; });
+    if (!expect(!fullscreenAlphaRestoreGoal(true, true, fullscreenCleared, 0.0F),
+                "clearing fullscreen before Abort keeps native alpha for uncovered windows") ||
+        !expect(!fullscreenAlphaRestoreGoal(true, true, pinnedDuringOverview, 0.0F),
+                "pinning a covered window during overview keeps its native alpha") ||
+        !expect(fullscreenAlphaRestoreGoal(true, true, fullscreenIntact, 1.0F) == 0.0F,
+                "still-covered windows restore the snapshot value and replace a stale fade-in goal") ||
+        !expect(fullscreenAlphaRestoreGoal(true, true, fullscreenIntact, 0.0F) == 0.0F,
+                "Abort with fullscreen intact restores still-covered windows") ||
+        !expect(!fullscreenAlphaRestoreGoal(false, true, true, 1.0F),
+                "newly covered windows do not replay a snapshot captured while uncovered") ||
+        !expect(fullscreenAlphaRestoreGoal(true, false, false, 0.75F) == 0.75F,
+                "unmapped windows and windows without a workspace restore the saved goal"))
+        return EXIT_FAILURE;
+
+    // Model close, teardown after unmap, then remap without a covering fullscreen.
+    std::optional<float> closingSnapshot = 0.0F;
+    if (shouldDropFullscreenAlphaBackupOnClose(true, true, fullscreenCleared))
+        closingSnapshot.reset();
+    const auto clearedThenRemappedAlpha = closingSnapshot ? fullscreenAlphaRestoreGoal(true, false, false, *closingSnapshot).value_or(1.0F) : 1.0F;
+    if (!expect(clearedThenRemappedAlpha == 1.0F, "an uncovered window keeps native alpha after unmap and remap") ||
+        !expect(!shouldDropFullscreenAlphaBackupOnClose(true, true, fullscreenIntact), "a still-covered closing window keeps its snapshot") ||
+        !expect(!shouldDropFullscreenAlphaBackupOnClose(true, false, false), "a missing workspace does not prove the window is uncovered") ||
+        !expect(!shouldDropFullscreenAlphaBackupOnClose(false, true, fullscreenCleared), "closing preserves snapshots originally taken while uncovered"))
+        return EXIT_FAILURE;
+
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        if (!expect(suppressScrollGestureHardFit(mask & 1, mask & 2, mask & 4, mask & 8) == (mask == 15),
+                    "hard fit guard only suppresses active matching layout HARD input"))
+            return EXIT_FAILURE;
+    }
+    // First swipe takes ownership; each immediate restart inherits it until
+    // the final end schedules restoration on the next mouse move.
+    bool deferred = false;
+    bool overridden = false;
+    for (int restart = 0; restart < 3; ++restart) {
+        const bool previouslyOverridden = overridden;
+        overridden = true;
+        const bool owns = scrollGestureOwnsFollowFocusRestore(false, previouslyOverridden, overridden, deferred);
+        deferred = false;
+        if (!expect(owns, "restarted swipe retains deferred follow_focus restore ownership"))
+            return EXIT_FAILURE;
+        deferred = owns;
+    }
+    if (!expect(deferred && !scrollGestureOwnsFollowFocusRestore(false, true, true, false) &&
+                    !scrollGestureOwnsFollowFocusRestore(true, true, true, true) && !scrollGestureOwnsFollowFocusRestore(false, false, false, false),
+                "restore excludes overview-owned overrides, Stage and failed overrides"))
+        return EXIT_FAILURE;
+
     // Quickshell reserves 58px but keeps an 820px layer for popups. The
     // visible bar center must stay fixed under scaling, leaving the full
     // +/-128px strip translation intact instead of cancelling it on a 6K screen.

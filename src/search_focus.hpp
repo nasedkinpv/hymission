@@ -1,18 +1,50 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
+
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 namespace hymission {
 
-enum class SearchKeyAction { Forward, Buffer, Stop };
+enum class SearchKeyAction { Forward, Buffer, Stop, Pass };
 enum class SearchKeyRoute { Helper, Overview };
 
+template <typename Range, typename MatchesKey, typename IsPressed>
+inline bool hasBufferedSearchPress(const Range& keys, MatchesKey matchesKey, IsPressed isPressed) {
+    for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+        if (matchesKey(*it))
+            return isPressed(*it);
+    }
+    return false;
+}
+
 // Escape must remain a way out while a spawned helper is not yet usable.
-inline SearchKeyAction searchKeyAction(bool focused, bool escapePressed) {
+inline bool searchShortcutPress(bool pressed, uint32_t keysym, bool commandModifierHeld) {
+    if (!pressed)
+        return false;
+    switch (keysym) {
+        case XKB_KEY_Super_L:
+        case XKB_KEY_Super_R:
+        case XKB_KEY_Control_L:
+        case XKB_KEY_Control_R:
+        case XKB_KEY_Alt_L:
+        case XKB_KEY_Alt_R:
+        case XKB_KEY_Meta_L:
+        case XKB_KEY_Meta_R:
+        case XKB_KEY_Hyper_L:
+        case XKB_KEY_Hyper_R: return true;
+        default: return commandModifierHeld;
+    }
+}
+
+inline SearchKeyAction searchKeyAction(bool focused, bool escapePressed, bool passToCore) {
     if (focused)
         return SearchKeyAction::Forward;
-    return escapePressed ? SearchKeyAction::Stop : SearchKeyAction::Buffer;
+    if (escapePressed)
+        return SearchKeyAction::Stop;
+    return passToCore ? SearchKeyAction::Pass : SearchKeyAction::Buffer;
 }
 
 // Stopping an unavailable helper must resume overview handling of this same
@@ -28,6 +60,8 @@ template <typename StopSearch, typename BufferKey>
             return SearchKeyRoute::Helper;
         case SearchKeyAction::Forward:
             return SearchKeyRoute::Helper;
+        case SearchKeyAction::Pass:
+            return SearchKeyRoute::Overview;
     }
     return SearchKeyRoute::Overview;
 }

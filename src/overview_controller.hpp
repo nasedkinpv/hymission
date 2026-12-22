@@ -21,6 +21,7 @@ struct SEventLoopDoLaterLock;
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <sys/types.h>
 
@@ -115,6 +116,7 @@ class OverviewController {
                                                      const IPointer::SSwipeUpdateEvent& event, float deltaScale);
     void                          updateScrollGesture(const IPointer::SSwipeUpdateEvent& event);
     void                          endScrollGesture(bool cancelled);
+    [[nodiscard]] bool suppressScrollGestureHardFitForAlgorithm(void* algorithm, bool hardInput) const;
     void                          refreshAfterOfficialScrollMove(const char* source);
 
     void renderStage(eRenderStage stage);
@@ -167,6 +169,7 @@ class OverviewController {
     void                       scrollMoveGestureEndHook(void* gestureThisptr, const ITrackpadGesture::STrackpadGestureEnd& e);
   private:
     [[nodiscard]] bool nativeWindowRenderActive() const;
+    void clearRawWindowRender();
 
     friend class OverviewOverlayPassElement;
 
@@ -209,6 +212,7 @@ class OverviewController {
         PHLWINDOW window;
         float     value = 1.0F;
         float     goal = 1.0F;
+        bool      wasCovered = false;
     };
 
     struct ManagedWindow {
@@ -434,6 +438,7 @@ class OverviewController {
         bool                      restoreScrollingFollowFocus = false;
         bool                      stageTarget = false;
         PHLWORKSPACEREF            stageWorkspace;
+        PHLWORKSPACEREF workspace;
     };
 
     struct WorkspaceNameBackup {
@@ -961,6 +966,7 @@ class OverviewController {
     hooks::Lease*            m_unifiedWorkspaceSwipeEndFunctionHook = nullptr;
     hooks::Lease*            m_scrollMoveGestureBeginFunctionHook = nullptr;
     hooks::Lease*            m_scrollMoveGestureUpdateFunctionHook = nullptr;
+    hooks::Lease* m_scrollFocusFunctionHook = nullptr;
     hooks::Lease*            m_scrollMoveGestureEndFunctionHook = nullptr;
     SurfaceGetTexBoxFn        m_surfaceTexBoxOriginal = nullptr;
     SurfaceBoundingBoxFn      m_surfaceBoundingBoxOriginal = nullptr;
@@ -1068,11 +1074,13 @@ class OverviewController {
     std::size_t              m_stripSnapshotRenderDepth = 0;
     std::size_t              m_externalRawWindowRenderDepth = 0;
     std::string              m_externalRawWindowRenderToken;
+    SP<CEventLoopTimer>      m_externalRawWindowRenderTimer;
     std::string              m_externalCaptureInputToken;
     std::chrono::steady_clock::time_point m_externalCaptureInputSuppressUntil = {};
     bool                     m_stripSnapshotsDirty = false;
     bool                     m_stripSnapshotRefreshScheduled = false;
     bool                     m_primaryButtonPressed = false;
+    std::unordered_set<uint32_t> m_consumedMouseButtons;
     bool                     m_closeButtonPressLatched = false; // swallow release after close-button click
     bool                     m_groupLabelPressLatched = false;
     bool                     m_closeCursorOverride = false;     // forcing the "pointer" cursor while hover
@@ -1126,6 +1134,7 @@ class OverviewController {
     CHyprSignalListener       m_windowActiveListener;
     CHyprSignalListener       m_windowMoveWorkspaceListener;
     CHyprSignalListener       m_workspaceActiveListener;
+    CHyprSignalListener       m_specialWorkspaceActiveListener;
     CHyprSignalListener       m_monitorRemovedListener;
     CHyprSignalListener       m_monitorFocusedListener;
     CHyprSignalListener       m_configReloadedListener;

@@ -317,6 +317,7 @@ constexpr double STRIP_DRAG_DIM_ALPHA = 0.28;
 // filters out incidental cross-through.
 constexpr auto   HOVER_SELECTION_RETARGET_DWELL = std::chrono::milliseconds(150);
 constexpr auto   TOGGLE_SWITCH_RELEASE_POLL_INTERVAL = std::chrono::milliseconds(16);
+constexpr auto   RAW_WINDOW_RENDER_TIMEOUT = std::chrono::seconds(10);
 constexpr auto   CAPTURE_INPUT_SUPPRESS_TIMEOUT = std::chrono::seconds(10);
 constexpr auto   PICK_LABEL_PREFIX_TIMEOUT = std::chrono::milliseconds(1500);
 constexpr auto   MISSION_CONTROL_WORKSPACE_NAME = "Mission Control";
@@ -366,6 +367,11 @@ class ScopedFlag {
 
 std::vector<PHLWORKSPACE> workspaceStateWorkspaces() {
     return ::State::workspaceState() ? ::State::workspaceState()->workspacesCopy() : std::vector<PHLWORKSPACE>{};
+}
+
+bool coveredByFullscreen(const PHLWINDOW& window) {
+    const bool pinned = static_cast<bool>(window->m_state & Desktop::View::WINDOW_STATE_PINNED);
+    return fullscreenAlphaCovered(pinned, [&] { return window->isBlockedByFullscreen(); });
 }
 
 bool isWindowFadingOut(const PHLWINDOW&) {
@@ -2342,6 +2348,17 @@ void hkScrollMoveGestureEnd(void* gestureThisptr, const ITrackpadGesture::STrack
     g_controller->scrollMoveGestureEndHook(gestureThisptr, e);
 }
 
+using ScrollFocusFn = void (*)(Layout::Tiled::CScrollingAlgorithm*, SP<Layout::ITarget>, Layout::Tiled::CScrollingAlgorithm::eInputMode);
+ScrollFocusFn scrollFocusOriginal = nullptr;
+
+void hkScrollFocus(Layout::Tiled::CScrollingAlgorithm* algorithm, SP<Layout::ITarget> target, Layout::Tiled::CScrollingAlgorithm::eInputMode input) {
+    if (g_controller &&
+        g_controller->suppressScrollGestureHardFitForAlgorithm(algorithm, input == Layout::Tiled::CScrollingAlgorithm::INPUT_MODE_HARD))
+        return;
+    if (scrollFocusOriginal)
+        scrollFocusOriginal(algorithm, std::move(target), input);
+}
+
 } // namespace
 
 OverviewController::OverviewController(HANDLE handle) : m_handle(handle) {
@@ -2355,6 +2372,7 @@ OverviewController::~OverviewController() {
     clearStripWindowDragState();
     cancelAndClearTimer(m_hiddenStripProxyRefreshTimer);
     cancelAndClearTimer(m_stripRefreshTimer);
+    cancelAndClearTimer(m_externalRawWindowRenderTimer);
     stopSearchInput();
     setDamageTrackingOverride(false);
     destroyGaussianBlurPipeline();
@@ -2431,8 +2449,29 @@ bool OverviewController::initialize() {
         // Copy the signal payload immediately; forwarding the raw listener arg
         // has produced corrupted button/state values on current Hyprland builds.
         const auto copiedEvent = event;
-        if (handleMouseButton(copiedEvent))
+        if (copiedEvent.button >= BTN_LEFT && copiedEvent.button <= BTN_TASK && copiedEvent.state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            const bool owned = m_consumedMouseButtons.erase(copiedEvent.button) != 0;
+            if (!owned) {
+                // Keep the existing fallback for a press whose button code was
+                // unusable, provided Hyprland has no native press to release.
+                if (!isVisible() || (copiedEvent.button == BTN_LEFT && m_primaryButtonPressed && !g_pInputManager->hasHeldButtons()))
+                    info.cancelled |= handleMouseButton(copiedEvent);
+                return;
+            }
+
+            handleMouseButton(copiedEvent);
+            // The bus event does not identify the pointer. A native press on
+            // another pointer may share this button code, so let Hyprland
+            // match the release whenever it is tracking any held button.
+            if (!g_pInputManager->hasHeldButtons())
+                info.cancelled = true;
+            return;
+        }
+        if (handleMouseButton(copiedEvent)) {
+            if (copiedEvent.state == WL_POINTER_BUTTON_STATE_PRESSED)
+                m_consumedMouseButtons.insert(copiedEvent.button);
             info.cancelled = true;
+        }
     });
     m_mouseAxisListener = events.input.mouse.axis.listen([this](const IPointer::SAxisEvent& event, Event::SCallbackInfo& info) {
         if (sessionLocked())
@@ -2491,8 +2530,16 @@ bool OverviewController::initialize() {
     m_windowCloseListener = events.window.close.listen([this](PHLWINDOW window) {
         if (m_draggedWindowIndex && *m_draggedWindowIndex<m_state.windows.size() && m_state.windows[*m_draggedWindowIndex].window==window)
             clearStripWindowDragState();
-        if (isVisible())
+        if (isVisible() && window) {
             markWindowClosePending(window);
+            // Check coverage before unmap clears the workspace and teardown falls back to the snapshot.
+            std::erase_if(m_fullscreenAlphaBackups, [&](const FullscreenAlphaBackup& backup) {
+                if (backup.window != window)
+                    return false;
+                const bool hasMappedWorkspace = window->mapped() && window->m_workspace;
+                return shouldDropFullscreenAlphaBackupOnClose(backup.wasCovered, hasMappedWorkspace, hasMappedWorkspace && coveredByFullscreen(window));
+            });
+        }
         pruneWindowActivationHistory(window);
         handleWindowSetChange(window, WindowSetChangeKind::General, true);
     });
@@ -2508,6 +2555,10 @@ bool OverviewController::initialize() {
     m_windowMoveWorkspaceListener =
         events.window.moveToWorkspace.listen([this](PHLWINDOW window, PHLWORKSPACE) { handleWindowSetChange(window, WindowSetChangeKind::MoveToWorkspace); });
     m_workspaceActiveListener = events.workspace.active.listen([this](PHLWORKSPACE workspace) { handleWorkspaceChange(workspace); });
+    m_specialWorkspaceActiveListener = events.workspace.specialActive.listen([this](PHLWORKSPACE, PHLMONITOR monitor) {
+        if (isVisible() && m_state.collectionPolicy.includeSpecial && ownsMonitor(monitor))
+            scheduleVisibleStateRebuild();
+    });
     m_monitorRemovedListener = events.monitor.removed.listen([this](PHLMONITOR monitor) { handleMonitorChange(monitor); });
     m_monitorFocusedListener = events.monitor.focused.listen([this](PHLMONITOR) {
         if (isVisible() && shouldHandleInput())
@@ -2943,6 +2994,9 @@ std::string OverviewController::handleRawWindowRenderCommand(const std::string& 
 
         m_externalRawWindowRenderToken = token;
         ++m_externalRawWindowRenderDepth;
+        armOrRescheduleTimer(m_externalRawWindowRenderTimer, RAW_WINDOW_RENDER_TIMEOUT, [this](SP<CEventLoopTimer>, void*) {
+            clearRawWindowRender();
+        });
         return "ok\n";
     }
 
@@ -2951,9 +3005,17 @@ std::string OverviewController::handleRawWindowRenderCommand(const std::string& 
 
     --m_externalRawWindowRenderDepth;
     if (m_externalRawWindowRenderDepth == 0)
-        m_externalRawWindowRenderToken.clear();
+        clearRawWindowRender();
 
     return "ok\n";
+}
+
+void OverviewController::clearRawWindowRender() {
+    m_externalRawWindowRenderDepth = 0;
+    m_externalRawWindowRenderToken.clear();
+    cancelAndClearTimer(m_externalRawWindowRenderTimer);
+    if (isVisible())
+        damageOwnedMonitors();
 }
 
 bool OverviewController::rawWindowRenderActive() const {
@@ -3581,8 +3643,16 @@ void OverviewController::handleKeyboard(const IKeyboard::SKeyEvent& event, Event
         // ensureSearchInputFocus may stop an expired search. Let this event
         // continue through normal overview handling in that case.
         if (m_searchActive) {
+            // Core press records must see releases whose presses were not buffered.
+            const bool unpairedRelease = event.state == WL_KEYBOARD_KEY_STATE_RELEASED && !hasBufferedSearchPress(
+                m_searchPendingKeys, [&](const auto& key) { return key.event.keycode == event.keycode; },
+                [](const auto& key) { return key.event.state == WL_KEYBOARD_KEY_STATE_PRESSED; });
+            // Compositor shortcuts are never search text.
+            const bool shortcutPress = searchShortcutPress(event.state == WL_KEYBOARD_KEY_STATE_PRESSED, keysym,
+                !overviewTextInputAllowed(static_cast<uint32_t>(keyboard->getModifiers()),
+                                          static_cast<uint32_t>(Input::HL_MODIFIER_CTRL | Input::HL_MODIFIER_ALT | Input::HL_MODIFIER_META)));
             const auto route = routeSearchKey(
-                searchKeyAction(focused, event.state == WL_KEYBOARD_KEY_STATE_PRESSED && keysym == XKB_KEY_Escape),
+                searchKeyAction(focused, event.state == WL_KEYBOARD_KEY_STATE_PRESSED && keysym == XKB_KEY_Escape, unpairedRelease || shortcutPress),
                 [this] {
                     stopSearchInput();
                     rebuildVisibleState({}, true);
@@ -4130,6 +4200,24 @@ void OverviewController::handleMonitorChange(PHLMONITOR monitor) {
         return;
 
     clearSpatialPickCache();
+
+    const bool hasRemainingOutput = std::ranges::any_of(m_state.participatingMonitors, [&](const auto& candidate) {
+        return candidate && candidate != monitor && candidate->enabled();
+    });
+    if (!hasRemainingOutput && ownsMonitor(monitor)) {
+        // The removed output no longer schedules frames. Finish the abort
+        // from idle even when we were already closing.
+        m_gestureSession = {};
+        m_scrollGestureSession = {};
+        m_workspaceSwipeGesture = {};
+        clearRelayoutProgressAnimation();
+        m_state.closeMode = CloseMode::Abort;
+        m_state.pendingExitFocus.reset();
+        m_state.phase = Phase::Closing;
+        m_deactivatePending = true;
+        scheduleDeactivate();
+        return;
+    }
 
     if (m_workspaceTransition.active) {
         clearOverviewWorkspaceTransition();
@@ -5586,6 +5674,8 @@ GestureAxis OverviewController::gestureAxisForDirection(eTrackpadGestureDirectio
 PHLWORKSPACE OverviewController::scrollGestureWorkspace() const {
     // Keep the Stage target pinned for the entire gesture. If it disappears,
     // do not accidentally redirect the remaining deltas to the active desktop.
+    if (m_scrollGestureSession.active)
+        return m_scrollGestureSession.workspace.lock();
     return m_scrollGestureSession.stageTarget ? m_scrollGestureSession.stageWorkspace.lock() : activeLayoutWorkspace();
 }
 
@@ -6655,6 +6745,15 @@ void OverviewController::endTrackpadGesture(bool cancelled) {
     settleGestureAnimation(!gesture.opening || commit, gesture.openness);
 }
 
+bool OverviewController::suppressScrollGestureHardFitForAlgorithm(void* algorithm, bool hardInput) const {
+    // Recalculate(UNKNOWN) hard-fits the focused column even with follow_focus=0.
+    // Match the algorithm, not the focused target: a recalc can use a target from
+    // another workspace. Stage canvas gestures write this same native offset.
+    const auto workspace = m_scrollGestureSession.workspace.lock();
+    return !sessionLocked() && suppressScrollGestureHardFit(m_scrollGestureSession.active, m_scrollGestureSession.route == ScrollGestureRoute::Layout,
+                                                            workspace && scrollingAlgorithmForWorkspace(workspace) == algorithm, hardInput);
+}
+
 bool OverviewController::beginScrollGesture(HymissionScrollMode mode, eTrackpadGestureDirection direction, const IPointer::SSwipeUpdateEvent& event, float deltaScale) {
     if (sessionLocked())
         return false;
@@ -6735,9 +6834,12 @@ bool OverviewController::beginScrollGesture(HymissionScrollMode mode, eTrackpadG
         .direction = direction,
         .deltaScale = deltaScale,
         .skipNextUpdate = true,
-        .restoreScrollingFollowFocus = !stageWorkspace && !scrollingFollowFocusWasOverridden && m_scrollingFollowFocusOverridden,
+        .restoreScrollingFollowFocus =
+            scrollGestureOwnsFollowFocusRestore(stageWorkspace.has_value(), scrollingFollowFocusWasOverridden, m_scrollingFollowFocusOverridden,
+                                                m_restoreScrollingFollowFocusAfterScrollMouseMove),
         .stageTarget = stageWorkspace.has_value(),
         .stageWorkspace = stageWorkspace ? *stageWorkspace : PHLWORKSPACE{},
+        .workspace = workspace,
     };
 
     if (debugLogsEnabled()) {
@@ -6747,6 +6849,10 @@ bool OverviewController::beginScrollGesture(HymissionScrollMode mode, eTrackpadG
             << " suppressScrollingFollowFocus=" << (m_scrollGestureSession.restoreScrollingFollowFocus ? 1 : 0);
         debugLog(out.str());
     }
+
+    // Transfer the deferred restore to this session across libinput restarts.
+    if (m_scrollGestureSession.restoreScrollingFollowFocus)
+        m_restoreScrollingFollowFocusAfterScrollMouseMove = false;
 
     if (!scrollActiveLayoutByGestureDelta(event, direction, deltaScale)) {
         if (m_scrollGestureSession.restoreScrollingFollowFocus)
@@ -7744,6 +7850,10 @@ void OverviewController::releaseAllHooks() {
     m_scrollMoveGestureBeginOriginal=nullptr;
     m_scrollMoveGestureUpdateOriginal=nullptr;
     m_scrollMoveGestureEndOriginal=nullptr;
+    if (m_scrollFocusFunctionHook)
+        hooks::remove(m_handle, m_scrollFocusFunctionHook);
+    m_scrollFocusFunctionHook = nullptr;
+    scrollFocusOriginal = nullptr;
     decorationGradientOriginal=nullptr;
 }
 
@@ -7780,6 +7890,8 @@ bool OverviewController::installHooks() {
     static_assert(std::is_same_v<ScrollMoveGestureBeginFn, decltype(&hkScrollMoveGestureBegin)>);
     static_assert(std::is_same_v<ScrollMoveGestureUpdateFn, decltype(&hkScrollMoveGestureUpdate)>);
     static_assert(std::is_same_v<ScrollMoveGestureEndFn, decltype(&hkScrollMoveGestureEnd)>);
+    static_assert(std::is_same_v<ScrollFocusFn, decltype(&hkScrollFocus)>);
+    HYMISSION_NATIVE_HOOK_ABI(ScrollFocusFn, Layout::Tiled::CScrollingAlgorithm, Layout::Tiled::CScrollingAlgorithm, focusOnInput);
     static_assert(std::is_same_v<BorderDrawFn, decltype(&hkShadowDraw)>);
     static_assert(std::is_same_v<BorderDrawFn, decltype(&hkGroupBarDraw)>);
     static_assert(std::is_same_v<SurfaceBlurNeedsFn, decltype(&hkSurfaceNeedsPrecomputeBlur)>);
@@ -7912,6 +8024,14 @@ bool OverviewController::installHooks() {
     (void)hookFunction("begin", "CScrollMoveTrackpadGesture::begin(ITrackpadGesture::STrackpadGestureBegin const&)", m_scrollMoveGestureBeginFunctionHook, hooks::target(&hkScrollMoveGestureBegin));
     (void)hookFunction("update", "CScrollMoveTrackpadGesture::update(ITrackpadGesture::STrackpadGestureUpdate const&)", m_scrollMoveGestureUpdateFunctionHook, hooks::target(&hkScrollMoveGestureUpdate));
     (void)hookFunction("end", "CScrollMoveTrackpadGesture::end(ITrackpadGesture::STrackpadGestureEnd const&)", m_scrollMoveGestureEndFunctionHook, hooks::target(&hkScrollMoveGestureEnd));
+
+    (void)hookFunction(
+        "focusOnInput",
+        "Layout::Tiled::CScrollingAlgorithm::focusOnInput(Hyprutils::Memory::CSharedPointer<Layout::ITarget>, Layout::Tiled::CScrollingAlgorithm::eInputMode)",
+        m_scrollFocusFunctionHook, hooks::target(&hkScrollFocus));
+    activateOptionalHook(m_scrollFocusFunctionHook, scrollFocusOriginal, "layout scroll hard-fit guard");
+    if (!scrollFocusOriginal && Log::logger)
+        LOG(Log::WARN, "[hymission] layout scroll hard-fit guard disabled: focusOnInput hook unavailable");
 
     m_shouldRenderWindowOriginal = nullptr;
     m_effectiveAlphaOriginal = nullptr;
@@ -10653,8 +10773,6 @@ bool OverviewController::clearWorkspaceFullscreenForExitTarget(const PHLWINDOW& 
 
     Fullscreen::controller()->setFullscreenMode(fullscreenWindow, FSMODE_NONE);
 
-    if (backupIt->workspace) {
-    }
     if (const auto workspaceMonitor = backupIt->workspace->m_monitor.lock())
         workspaceMonitor->m_solitaryClient.reset();
 
@@ -11294,8 +11412,6 @@ void OverviewController::schedulePendingWindowGeometryRetry(const PHLWINDOW& win
     const auto pendingTarget = m_pendingWindowGeometryRetryTarget.lock();
     if (pendingTarget != window)
         m_pendingWindowGeometryRetryRemaining = 2;
-    else
-        m_pendingWindowGeometryRetryRemaining = std::max<std::size_t>(m_pendingWindowGeometryRetryRemaining, 2);
     m_pendingWindowGeometryRetryTarget = window;
 
     if (m_pendingWindowGeometryRetryScheduled)
@@ -11479,7 +11595,7 @@ void OverviewController::setFullscreenRenderOverride(bool suppress) {
         }
 
         const auto exposeWindow = [&](const PHLWINDOW& window) {
-            if (!window)
+            if (!window || !window->mapped() || isWindowClosePending(window))
                 return;
 
             auto& alpha = window->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN);
@@ -11488,7 +11604,8 @@ void OverviewController::setFullscreenRenderOverride(bool suppress) {
             const bool alreadyBackedUp = existing != m_fullscreenAlphaBackups.end();
             const bool needsOverride = std::abs(alpha->value() - 1.0F) > 0.0001F || std::abs(alpha->goal() - 1.0F) > 0.0001F;
             if (!alreadyBackedUp && needsOverride) {
-                m_fullscreenAlphaBackups.push_back({.window = window, .value = alpha->value(), .goal = alpha->goal()});
+                m_fullscreenAlphaBackups.push_back({.window = window, .value = alpha->value(), .goal = alpha->goal(),
+                                                   .wasCovered = window->m_workspace && coveredByFullscreen(window)});
             }
 
             if (needsOverride) {
@@ -11516,10 +11633,20 @@ void OverviewController::setFullscreenRenderOverride(bool suppress) {
         if (!backup.window)
             continue;
 
+        // Fullscreen can change before teardown, even if the close is aborted.
+        const bool hasMappedWorkspace = backup.window->mapped() && backup.window->m_workspace;
+        const bool covered = hasMappedWorkspace && coveredByFullscreen(backup.window);
+        const auto restoreGoal = fullscreenAlphaRestoreGoal(backup.wasCovered, hasMappedWorkspace, covered, backup.goal);
+        if (!restoreGoal && !covered)
+            continue;
+
         auto& alpha = backup.window->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN);
-        alpha->setValueAndWarp(backup.value);
-        if (std::abs(backup.goal - backup.value) > 0.0001F)
-            *alpha = backup.goal;
+        if (restoreGoal)
+            alpha->setValueAndWarp(backup.value);
+        // Newly covered windows fade from their current value.
+        const float goal = restoreGoal.value_or(0.0F);
+        if (covered || std::abs(goal - alpha->goal()) > 0.0001F)
+            *alpha = goal;
     }
     m_fullscreenAlphaBackups.clear();
 
@@ -12027,6 +12154,7 @@ void OverviewController::beginClose(CloseMode mode, std::optional<double> fromVi
 
 void OverviewController::handleSessionLock() {
     ++inputGeneration;
+    m_consumedMouseButtons.clear();
     // Discard ownership without calling any gesture completion/commit path.
     m_gestureSession = {};
     m_scrollGestureSession = {};
@@ -12224,10 +12352,12 @@ void OverviewController::deactivate() {
     m_state = {};
     StageController::finishOverview();
     for (const auto& ownedMonitor : ownedMonitors) {
+        if (!ownedMonitor->enabled())
+            continue;
         g_pHyprRenderer->damageMonitor(ownedMonitor);
         ownedMonitor->scheduleFrame();
     }
-    if (monitor) {
+    if (monitor && monitor->enabled()) {
         g_pHyprRenderer->damageMonitor(monitor);
         monitor->scheduleFrame();
     }
@@ -12281,6 +12411,8 @@ void OverviewController::scheduleDeactivate() {
 
 void OverviewController::damageOwnedMonitors() const {
     for (const auto& monitor : ownedMonitors()) {
+        if (!monitor->enabled())
+            continue;
         g_pHyprRenderer->damageMonitor(monitor);
         monitor->scheduleFrame();
     }
