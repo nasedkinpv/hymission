@@ -10,6 +10,7 @@ struct SEventLoopDoLaterLock;
 #include "search_child_process.hpp"
 #include "search_focus.hpp"
 #include "deferred_snapshot.hpp"
+#include "text_cache.hpp"
 #include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
 
 #include <array>
@@ -915,6 +916,8 @@ class OverviewController {
     void refreshWorkspaceStripSnapshots();
     void scheduleWorkspaceStripSnapshotRefresh();
     void armWorkspaceStripRefreshTimer();
+    void refreshNextWorkspaceStripSnapshot();
+    [[nodiscard]] SP<Render::ITexture> overviewText(const std::string& text, const CHyprColor& color, int size, int maxWidth) const;
     void renderWorkspaceStripSnapshot(WorkspaceStripEntry& entry);
     [[nodiscard]] bool shouldHideLayerSurface(const PHLLS& layer, const PHLMONITOR& monitor) const;
     void renderBackdrop() const;
@@ -1079,6 +1082,9 @@ class OverviewController {
     std::chrono::steady_clock::time_point m_externalCaptureInputSuppressUntil = {};
     bool                     m_stripSnapshotsDirty = false;
     bool                     m_stripSnapshotRefreshScheduled = false;
+    std::size_t              m_stripRefreshCursor = 0;
+    SP<Render::IFramebuffer> m_stripScratchFramebuffer;
+    mutable TextCache<SP<Render::ITexture>> m_textCache;
     bool                     m_primaryButtonPressed = false;
     std::unordered_set<uint32_t> m_consumedMouseButtons;
     bool                     m_closeButtonPressLatched = false; // swallow release after close-button click

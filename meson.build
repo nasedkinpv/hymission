@@ -143,6 +143,13 @@ config_command_test = executable('hymission-config-command-test',
 )
 test('hymission-config-command-test', config_command_test)
 
+text_cache_test = executable('hymission-text-cache-test',
+  'tools/text_cache_test.cpp',
+  include_directories: include_directories('src'),
+  install: false,
+)
+test('hymission-text-cache-test', text_cache_test)
+
 deferred_snapshot_test = executable('hymission-deferred-snapshot-test',
   'tools/deferred_snapshot_test.cpp',
   include_directories: include_directories('src'),

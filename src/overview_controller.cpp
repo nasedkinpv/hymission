@@ -12349,6 +12349,8 @@ void OverviewController::deactivate() {
     m_workspaceSwipeGesture = {};
     m_stripSnapshotsDirty = false;
     m_stripSnapshotRefreshScheduled = false;
+    m_stripScratchFramebuffer.reset();
+    m_textCache.clear();
     m_state = {};
     StageController::finishOverview();
     for (const auto& ownedMonitor : ownedMonitors) {
@@ -13683,6 +13685,12 @@ void OverviewController::renderBackdrop() const {
     renderContext().m_pass.add(makeUnique<CRectPassElement>(data));
 }
 
+SP<Render::ITexture> OverviewController::overviewText(const std::string& text, const CHyprColor& color, int size, int maxWidth) const {
+    return m_textCache.get(text, color.r, color.g, color.b, size, maxWidth,
+        [&](int limit) { return g_pHyprRenderer->renderText(text, CHyprColor{color.r, color.g, color.b, 1.0}, size, false, "", limit); },
+        [](const SP<Render::ITexture>& texture) { return static_cast<int>(texture->m_size.x); });
+}
+
 void OverviewController::renderSelectionChrome() const {
     const double progress = focusChromeOpacity(visualProgress());
     if (progress <= 0.0 || m_draggedWindowIndex)
@@ -13739,14 +13747,13 @@ void OverviewController::renderSelectionChrome() const {
             const Rect  rectGlobal = currentPreviewRect(window);
             const Rect  rect = rectToMonitorRenderLocal(rectGlobal, renderMonitor);
             renderPreviewOutline(window.window, rectGlobal, colorWithAlphaMultiplier(focusSelectedColor(), progress), focusSelectedThickness());
-            auto texture =
-                g_pHyprRenderer->renderText(window.title, colorWithAlphaMultiplier(focusTitleColor(), progress), scaleFontSizeForRender(renderMonitor, 16), false, "",
-                                            static_cast<int>(rect.width));
+            const auto titleColor = colorWithAlphaMultiplier(focusTitleColor(), progress);
+            auto texture = overviewText(window.title, titleColor, scaleFontSizeForRender(renderMonitor, 16), static_cast<int>(rect.width));
             if (texture) {
                 const Rect titleRect =
                     makeRect(rect.x, std::max(scaleLengthForRender(renderMonitor, 8.0), rect.y - texture->m_size.y - scaleLengthForRender(renderMonitor, TITLE_PADDING)),
                              texture->m_size.x, texture->m_size.y);
-                g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(titleRect), {});
+                g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(titleRect), {.a = static_cast<float>(titleColor.a)});
             }
         }
     }
@@ -14002,13 +14009,13 @@ void OverviewController::renderCollapsedGroupLabels() const {
             const std::string title = member && !member->metadata().title().empty() ? member->metadata().title() : std::to_string(memberIndex + 1);
             const double pad = scaleLengthForRender(monitor, 8.0);
             const int maxWidth = std::max(1, static_cast<int>(std::floor(segment.width - pad * 2.0)));
-            auto texture = g_pHyprRenderer->renderText(title, colorWithAlphaMultiplier(focusTitleColor(), progress * (memberIndex == current ? 1.0 : 0.66)),
-                                                       scaleFontSizeForRender(monitor, std::clamp(barGlobal.height * 0.44, 9.0, 11.5)), false, "", maxWidth);
+            const auto titleColor = colorWithAlphaMultiplier(focusTitleColor(), progress * (memberIndex == current ? 1.0 : 0.66));
+            auto texture = overviewText(title, titleColor, scaleFontSizeForRender(monitor, std::clamp(barGlobal.height * 0.44, 9.0, 11.5)), maxWidth);
             if (!texture)
                 continue;
             const Rect textRect = makeRect(segment.x + pad, segment.y + (segment.height - texture->m_size.y) * 0.5,
                                            std::min<double>(texture->m_size.x, maxWidth), texture->m_size.y);
-            g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(textRect), {});
+            g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(textRect), {.a = static_cast<float>(titleColor.a)});
         }
     }
 }
@@ -14070,7 +14077,7 @@ void OverviewController::renderPickLabels() const {
         if (rectLocal.width < fontSize * 4.0 || rectLocal.height < fontSize * 4.0)
             continue;
 
-        auto texture = g_pHyprRenderer->renderText(label, textColor, scaleFontSizeForRender(renderMonitor, fontSize), false, "", static_cast<int>(rectLocal.width));
+        auto texture = overviewText(label, textColor, scaleFontSizeForRender(renderMonitor, fontSize), static_cast<int>(rectLocal.width));
         if (!texture)
             continue;
 
@@ -14084,7 +14091,7 @@ void OverviewController::renderPickLabels() const {
         g_pHyprOpenGL->renderRect(renderContext(), toBox(chipLocal), chipColor, {.round = static_cast<int>(pad)});
 
         const Rect textLocal = makeRect(chipLocal.x + pad, chipLocal.y + pad, texture->m_size.x, texture->m_size.y);
-        g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(textLocal), {});
+        g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(textLocal), {.a = static_cast<float>(textColor.a)});
     }
 }
 
@@ -14579,7 +14586,11 @@ void OverviewController::renderWorkspaceStripSnapshot(WorkspaceStripEntry& entry
         if (renderWorkspaceContents) {
             const int renderFbWidth = std::max(1, static_cast<int>(std::lround(monitor->m_transformedSize.x)));
             const int renderFbHeight = std::max(1, static_cast<int>(std::lround(monitor->m_transformedSize.y)));
-            auto      fullSizeFramebuffer = createFramebuffer("hymission workspace strip full snapshot");
+            // Every card is rendered at monitor size and scaled down right away, so
+            // all of them share one buffer instead of allocating it per card.
+            if (!m_stripScratchFramebuffer)
+                m_stripScratchFramebuffer = createFramebuffer("hymission workspace strip full snapshot");
+            const auto fullSizeFramebuffer = m_stripScratchFramebuffer;
             if (fullSizeFramebuffer && fullSizeFramebuffer->alloc(renderFbWidth, renderFbHeight, snapshotFormat)) {
                 fullSizeFramebuffer->setImageDescription(monitor->workBufferImageDescription());
                 setFramebufferLinearFiltering(*fullSizeFramebuffer);
@@ -14730,6 +14741,7 @@ void OverviewController::refreshWorkspaceStripSnapshots() {
     }
 
     m_stripSnapshotsDirty = false;
+    m_stripRefreshCursor = 0;
     for (auto& entry : m_state.stripEntries)
         renderWorkspaceStripSnapshot(entry);
 
@@ -14747,13 +14759,28 @@ void OverviewController::armWorkspaceStripRefreshTimer() {
 
     // Arm after completion, not from every rendered frame. Explicit interaction
     // refreshes bypass the interval and start a fresh idle-refresh deadline.
-    armOrRescheduleTimer(m_stripRefreshTimer, std::chrono::milliseconds(interval), [this](SP<CEventLoopTimer>, void*) {
+    // One card per tick: repainting the whole strip at once costs a frame at 120 Hz.
+    const auto tick = std::max(1L, interval / static_cast<long>(m_state.stripEntries.size()));
+    armOrRescheduleTimer(m_stripRefreshTimer, std::chrono::milliseconds(tick), [this](SP<CEventLoopTimer>, void*) {
         cancelAndClearTimer(m_stripRefreshTimer);
-        if (g_controller != this || !shouldContinuouslyRefreshWorkspaceStripSnapshots())
-            return;
-        m_stripSnapshotsDirty = true;
-        scheduleWorkspaceStripSnapshotRefresh();
+        if (g_controller == this)
+            refreshNextWorkspaceStripSnapshot();
     });
+}
+
+void OverviewController::refreshNextWorkspaceStripSnapshot() {
+    if (sessionLocked() || !isVisible() || !shouldContinuouslyRefreshWorkspaceStripSnapshots() || m_state.stripEntries.empty())
+        return;
+
+    if (m_stripSnapshotRenderDepth == 0 && !(g_pHyprOpenGL && renderContext().m_data.pMonitor)) {
+        if (m_stripRefreshCursor >= m_state.stripEntries.size())
+            m_stripRefreshCursor = 0;
+        renderWorkspaceStripSnapshot(m_state.stripEntries[m_stripRefreshCursor]);
+        // Present the whole round together: an idle overview still repaints once per interval.
+        if (++m_stripRefreshCursor >= m_state.stripEntries.size())
+            damageOwnedMonitors();
+    }
+    armWorkspaceStripRefreshTimer();
 }
 
 void OverviewController::scheduleWorkspaceStripSnapshotRefresh() {
